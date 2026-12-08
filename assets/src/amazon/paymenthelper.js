@@ -1316,6 +1316,66 @@ var paymentHelper = (module.exports = {
   },
 
   /**
+   * Make sure the charge permission carries the order correlation before a refund.
+   *
+   * Why: orders paid outside Kibo checkout (imported from Magento/HCL) never get
+   * `customInformation` stamped, so the refund IPN cannot map the refund to the
+   * Kibo order and the credit stays CreditPending.
+   *
+   * Only fills an EMPTY field: Amazon allows setting an empty merchantMetadata
+   * field on a Closed OneTime charge permission, but rejects changing one that is
+   * already set. Only customInformation is sent, because re-sending fields that
+   * are already set on a Closed charge permission is rejected.
+   *
+   * Never rejects and never waits longer than refundCorrelationTimeoutMs: a slow
+   * or failing Amazon call here must not block or fail the refund.
+   */
+  refundCorrelationTimeoutMs: 5000,
+
+  ensureOrderCorrelationForRefund: function (chargeId, context, payment) {
+    var self = this;
+    if (!self.isAmazonpayV2(payment)) return Promise.resolve();
+
+    var timer;
+    var timeout = new Promise(function (resolve) {
+      timer = setTimeout(function () {
+        console.warn("[ORDER CORRELATION] Refund: correlation check timed out (non-fatal), continuing with refund:", chargeId);
+        resolve();
+      }, self.refundCorrelationTimeoutMs);
+    });
+
+    return Promise.race([self.stampCorrelationForCharge(chargeId, context, payment), timeout]).then(function () {
+      clearTimeout(timer);
+    });
+  },
+
+  stampCorrelationForCharge: function (chargeId, context, payment) {
+    var self = this;
+    return Promise.resolve()
+      .then(function () {
+        return amazonPayV2.getCharge(chargeId);
+      })
+      .then(function (charge) {
+        var chargePermissionId = charge && charge.chargePermissionId;
+        if (!chargePermissionId) {
+          console.warn("[ORDER CORRELATION] Refund: no chargePermissionId on charge, skipping:", chargeId);
+          return;
+        }
+        return amazonPayV2.getChargePermission(chargePermissionId).then(function (chargePermission) {
+          var existing = chargePermission && chargePermission.merchantMetadata && chargePermission.merchantMetadata.customInformation;
+          if (existing) {
+            console.log("[ORDER CORRELATION] Refund: charge permission already has customInformation, skipping:", chargePermissionId);
+            return;
+          }
+          return self.stampOrderCorrelation(chargePermissionId, context, payment, {});
+        });
+      })
+      .catch(function (err) {
+        console.warn("[ORDER CORRELATION] Refund: correlation check failed (non-fatal), continuing with refund:", err && err.message);
+      });
+  },
+
+  /**
    * Create refund (v2)
    * Replaces creditPayment for v2
    */
@@ -1377,7 +1437,10 @@ var paymentHelper = (module.exports = {
         softDescriptor: "Refund"
       };
 
-      return amazonPayV2.createRefund(refundPayload)
+      return self.ensureOrderCorrelationForRefund(chargeId, context, payment)
+        .then(function () {
+          return amazonPayV2.createRefund(refundPayload);
+        })
         .then(function (refundResult) {
           console.log("Refund result:", refundResult);
 
