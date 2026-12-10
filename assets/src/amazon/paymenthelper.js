@@ -787,7 +787,7 @@ var paymentHelper = (module.exports = {
           "[ORDER CORRELATION] Skipping charge permission metadata stamp — missing tenantId, siteId or orderId",
           { tenantId: apiContext.tenantId, siteId: apiContext.siteId, orderId: payment && payment.orderId }
         );
-        return Promise.resolve();
+        return Promise.resolve("missing-ids");
       }
 
       var customInfo = {
@@ -813,7 +813,7 @@ var paymentHelper = (module.exports = {
           console.log(
             "[ORDER CORRELATION] Charge permission already carries matching correlation — skipping update call"
           );
-          return Promise.resolve();
+          return Promise.resolve("already-matching");
         }
       } catch (e) {
         // Existing value is unparseable — fall through and overwrite it.
@@ -833,14 +833,16 @@ var paymentHelper = (module.exports = {
       return amazonPayV2
         .updateChargePermission(chargePermissionId, { merchantMetadata: merchantMetadata })
         .then(function (result) {
-          console.log("[ORDER CORRELATION] Charge permission metadata stamped:", result && result.statusDetails);
+          console.log("[ORDER CORRELATION] Charge permission metadata stamped:", chargePermissionId, payment.orderId, result && result.statusDetails);
+          return "stamped";
         })
         .catch(function (err) {
-          console.warn("[ORDER CORRELATION] Failed to stamp charge permission metadata (non-fatal):", err);
+          console.warn("[ORDER CORRELATION] Failed to stamp charge permission metadata (non-fatal):", chargePermissionId, payment.orderId, err && err.message);
+          return "failed";
         });
     } catch (e) {
-      console.error("[ORDER CORRELATION] Exception stamping charge permission metadata (non-fatal):", e);
-      return Promise.resolve();
+      console.error("[ORDER CORRELATION] Exception stamping charge permission metadata (non-fatal):", chargePermissionId, e);
+      return Promise.resolve("failed");
     }
   },
 
@@ -1316,6 +1318,122 @@ var paymentHelper = (module.exports = {
   },
 
   /**
+   * Make sure the charge permission carries the order correlation before a refund.
+   *
+   * Why: orders paid outside Kibo checkout (imported from Magento/HCL) never get
+   * `customInformation` stamped, so the refund IPN cannot map the refund to the
+   * Kibo order and the credit stays CreditPending.
+   *
+   * Only fills an EMPTY field: Amazon allows setting an empty merchantMetadata
+   * field on a Closed OneTime charge permission, but rejects changing one that is
+   * already set. Only customInformation is sent, because re-sending fields that
+   * are already set on a Closed charge permission is rejected.
+   *
+   * Never rejects and never waits longer than refundCorrelationTimeoutMs: a slow
+   * or failing Amazon call here must not block or fail the refund.
+   */
+  refundCorrelationTimeoutMs: 5000,
+
+  ensureOrderCorrelationForRefund: function (chargeId, context, payment) {
+    var self = this;
+    if (!self.isAmazonpayV2(payment)) return Promise.resolve("not-v2");
+
+    // Shared with the stamp so a check that loses the race does not PATCH after the refund is created.
+    var state = { timedOut: false };
+    var timer;
+    var timeout = new Promise(function (resolve) {
+      timer = setTimeout(function () {
+        state.timedOut = true;
+        resolve("timeout");
+      }, self.refundCorrelationTimeoutMs);
+    });
+
+    return Promise.race([self.stampCorrelationForCharge(chargeId, context, payment, state), timeout]).then(function (outcome) {
+      clearTimeout(timer);
+      var log = outcome === "failed" || outcome === "timeout" ? console.warn : console.log;
+      var apiContext = (context && context.apiContext) || {};
+      log("[ORDER CORRELATION] Refund correlation outcome:", {
+        outcome: outcome,
+        tenantId: apiContext.tenantId,
+        siteId: apiContext.siteId,
+        chargeId: chargeId,
+        chargePermissionId: state.chargePermissionId,
+        orderId: payment && payment.orderId,
+        paymentId: payment && payment.id
+      });
+      return outcome;
+    });
+  },
+
+  stampCorrelationForCharge: function (chargeId, context, payment, state) {
+    var self = this;
+    state = state || {};
+    return Promise.resolve()
+      .then(function () {
+        return amazonPayV2.getCharge(chargeId);
+      })
+      .then(function (charge) {
+        var chargePermissionId = charge && charge.chargePermissionId;
+        if (!chargePermissionId) return "no-charge-permission";
+        state.chargePermissionId = chargePermissionId;
+        return amazonPayV2.getChargePermission(chargePermissionId).then(function (chargePermission) {
+          var existing = chargePermission && chargePermission.merchantMetadata && chargePermission.merchantMetadata.customInformation;
+          if (existing) {
+            self.warnOnCorrelationMismatch(existing, chargePermissionId, context, payment);
+            return "already-set";
+          }
+          if (state.timedOut) return "timeout";
+          return self.stampOrderCorrelation(chargePermissionId, context, payment, {});
+        });
+      })
+      .catch(function (err) {
+        console.warn("[ORDER CORRELATION] Refund: correlation check failed (non-fatal):", chargeId, err && err.message);
+        return "failed";
+      });
+  },
+
+  /**
+   * Log-only: warn when an already-set customInformation points to a different
+   * tenant/site/order. A Closed charge permission cannot be corrected, but the
+   * refund IPN will not find this order, so make the cause visible. Never throws.
+   */
+  warnOnCorrelationMismatch: function (existing, chargePermissionId, context, payment) {
+    try {
+      var apiContext = (context && context.apiContext) || {};
+      var expected = {
+        tenantId: apiContext.tenantId,
+        siteId: apiContext.siteId,
+        orderId: payment && payment.orderId,
+        paymentId: payment && payment.id
+      };
+      var found = null;
+      try {
+        found = JSON.parse(existing);
+      } catch (e) {
+        // Not JSON — treated as a mismatch below.
+      }
+      // Same rule as the authorize path: a missing paymentId is fine, a different one is not.
+      var matches =
+        !!found && typeof found === "object" &&
+        String(found.tenantId) === String(expected.tenantId) &&
+        String(found.siteId) === String(expected.siteId) &&
+        found.orderId === expected.orderId &&
+        (!found.paymentId || found.paymentId === expected.paymentId);
+      if (matches) return;
+      // Only our correlation keys are logged, never the raw value.
+      console.warn("[ORDER CORRELATION] Refund: existing customInformation does not match this order (non-fatal):", {
+        chargePermissionId: chargePermissionId,
+        expected: expected,
+        found: found && typeof found === "object"
+          ? { tenantId: found.tenantId, siteId: found.siteId, orderId: found.orderId, paymentId: found.paymentId }
+          : "unparseable"
+      });
+    } catch (e) {
+      // Logging must never affect the refund.
+    }
+  },
+
+  /**
    * Create refund (v2)
    * Replaces creditPayment for v2
    */
@@ -1377,7 +1495,10 @@ var paymentHelper = (module.exports = {
         softDescriptor: "Refund"
       };
 
-      return amazonPayV2.createRefund(refundPayload)
+      return self.ensureOrderCorrelationForRefund(chargeId, context, payment)
+        .then(function () {
+          return amazonPayV2.createRefund(refundPayload);
+        })
         .then(function (refundResult) {
           console.log("Refund result:", refundResult);
 
