@@ -79,6 +79,22 @@ class AmazonPayV2 {
     return response;
   }
 
+  async getChargePermission(chargePermissionId) {
+    constants.assertRequired(this.config, 'Amazon Pay not configured');
+    constants.assertRequired(chargePermissionId, 'Charge permission ID is required');
+    console.log('[AmazonPayV2.getChargePermission] Called for charge permission:', chargePermissionId);
+
+    const requestOptions = {
+      method: constants.METHODS.GET,
+      path: constants.PATHS.CHARGE_PERMISSIONS + '/' + chargePermissionId
+    };
+
+    const response = await makeSignedRequest(requestOptions, this.config);
+
+    console.log('[AmazonPayV2.getChargePermission] Completed successfully');
+    return response;
+  }
+
   async updateChargePermission(chargePermissionId, payload) {
     constants.assertRequired(this.config, 'Amazon Pay not configured');
     constants.assertRequired(chargePermissionId, 'Charge permission ID is required');
